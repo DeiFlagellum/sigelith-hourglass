@@ -706,6 +706,20 @@ def absorbing_segment(records: list, checkpoint_sha256: str) -> int:
     return 0
 
 
+def absorbing_segment_from(records: list, checkpoint_n: int) -> int:
+    """Numer pierwszego odcinka, ktorego ziarno wchlonelo checkpoint nr `checkpoint_n` albo
+    pozniejszy (albo 0). Checkpointy sa narastajace: kazdy pozniejszy zawiera wszystkie wpisy
+    wczesniejszego. Checkpoint tygodniowy powstaje razem z dziennym o tym samym rozmiarze drzewa
+    i sam nigdy nie jest najnowszy przy starcie odcinka - jego wpisy wchodza przez dzienny (§10).
+    Sprawdzajacy bierze checkpoint z wejsc tego odcinka (absorbing_segment po jego SHA-256)
+    i sciezke wpisu do niego."""
+    _check_int(checkpoint_n, 'checkpoint_n', 0)
+    for rec in records:
+        if rec['inputs']['checkpoint']['n'] >= checkpoint_n:
+            return rec['j']
+    return 0
+
+
 # Wiersz polecen.
 
 def _load_segments(seg_dir: str):

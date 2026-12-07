@@ -227,6 +227,24 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(hg.absorbing_segment(recs, cp), 2)
         self.assertEqual(hg.absorbing_segment(recs, '00' * 32), 0)
 
+    def test_absorbing_segment_from_a_later_checkpoint(self):
+        # Checkpoint tygodniowy (np. 76) powstaje razem z dziennym (77) i sam nie trafia do ziarna:
+        # jego wpisy wchodza przez pierwszy odcinek z checkpointem o numerze >= 76.
+        recs = [{'j': j, 'inputs': {'checkpoint': {'n': n, 'sha256': '00' * 32}}}
+                for j, n in ((1, 75), (2, 77), (3, 77), (4, 78))]
+        self.assertEqual(hg.absorbing_segment_from(recs, 75), 1)
+        self.assertEqual(hg.absorbing_segment_from(recs, 76), 2)
+        self.assertEqual(hg.absorbing_segment_from(recs, 77), 2)
+        self.assertEqual(hg.absorbing_segment_from(recs, 78), 4)
+        self.assertEqual(hg.absorbing_segment_from(recs, 79), 0)
+        with self.assertRaises(hg.HourglassError):
+            hg.absorbing_segment_from(recs, -1)
+        # na prawdziwym lancuchu: checkpoint odcinka 2 i kazdy wczesniejszy numer
+        real = self.chain['segments']
+        n2 = real[1]['inputs']['checkpoint']['n']
+        self.assertEqual(hg.absorbing_segment_from(real, n2), hg.absorbing_segment(
+            real, real[1]['inputs']['checkpoint']['sha256']))
+
     def test_cli_verifies_a_published_directory(self):
         import contextlib
         import io

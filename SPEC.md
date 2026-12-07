@@ -257,6 +257,12 @@ w_s         = ⌊ claim_s · N_s / (k_s · s_eff_s) ⌋                 millisec
 
 - A was absorbed into the seed of segment i (directly or through a checkpoint,
   `absorbing_segment()`), B contains φ_j. Only complete segments i … j count.
+- Checkpoints are cumulative: every later checkpoint contains all entries of an earlier one. An
+  entry is absorbed by the first segment whose seed holds the first checkpoint containing it or
+  any later one (`absorbing_segment_from()`). A weekly checkpoint is issued together with a daily
+  one of the same tree size and is never the newest at a segment start, so its entries get in
+  through that daily checkpoint. To check, take the checkpoint named in the inputs of segment i
+  (`absorbing_segment()` by its SHA-256) and the entry's inclusion path to it.
 - Every segment counts with the values of its own record: k_s = `k_assumed` and
   s_ref = `s_ref_nodes_per_s` hold at the time of computing; a later change applies only to new
   records. claim_s = claim_permille(t, λ) of the record, or claim_permille(t', λ) when only the
