@@ -294,11 +294,21 @@ w_s         = ⌊ claim_s · N_s / (k_s · s_eff_s) ⌋                 millisec
   break the chain: the segments before it and after it could have been computed in parallel.
 - For a prefix the verifier cannot compare `proof.sha256` (the hash of the whole file); it checks
   the prefix directly against the record's seed and root. The formats do not change.
-- Example: an entry from a year ago, "at least one day": 346 full proofs (86.5 MiB) and about
-  4,100 one-check prefixes (1 KiB each, 4 MiB) plus the records, about 100 MB in total instead
-  of about 1.2 GB.
-- Reference: `python -I reference/hourglass_ref.py age <directory>` takes the records i … j
-  without the genesis and accepts proof prefixes.
+- **A requested age needs only the first segments.** For "at least T" the segments i … j' with
+  the smallest j' whose bound reaches T are enough: the record of segment j' already exists, so
+  the entry is at least T old now, and later segments are not needed. Example (v1 parameters):
+  "at least one day" is segments i … i + 345 with full proofs (86.5 MiB) and 346 records,
+  however old the entry is.
+- Prefixes save bytes at the cost of more segments: per check, a prefix of about 69 checks
+  guarantees the most (at λ = 100, claim_permille(69, 100) = 366 against 762 with 256 checks).
+  With such prefixes "at least one day" is about 719 segments and 48.4 MiB, but the entry must be
+  about twice as old.
+- Reference: `python -I reference/hourglass_ref.py fetch <empty directory> --digest <hash> --age <T>`
+  fetches from the Sigelith server the shortest run of segments from i with full proofs, the
+  checkpoint file from the seed of segment i and the entry's path to it (§10.3); with `--to j`
+  instead of `--age`: segments i … j, e.g. up to a root found in a document B. `fetch` checks
+  nothing. `age <directory>` takes the records i … j without the genesis, accepts proof prefixes
+  and checks the entry of §10.3 when the directory holds it.
 
 ### 10.2 Several clocks
 
@@ -307,6 +317,26 @@ w_s         = ⌊ claim_s · N_s / (k_s · s_eff_s) ⌋                 millisec
   absorbed in that clock, B containing that clock's root). A pause of one clock is covered by the
   others; a cheater would have to outrun all of them.
 - All clocks count with the same s_ref (§10).
+
+### 10.3 The log entry in the checkpoint of the seed of segment i
+
+- The age applies to the entry when the entry is in the checkpoint in the inputs of segment i.
+  Hashes alone suffice: the entry is a leaf of the log's tree, the tree's root is in the
+  checkpoint file, and the SHA-256 of that file is in the seed of segment i. The log's signatures
+  are not needed for this.
+- Entry leaf (Sigelith specification, https://sigelith.org/spec/): SHA-256(0x00 ‖
+  ASCII(`beattime-entry-v1|<seq>|<digest>|<utc>`)), seq in decimal, digest as 64 hex characters,
+  utc with microseconds. Tree and path: RFC 9162 (§2.1.1, §2.1.3).
+- Check: the SHA-256 of the checkpoint file (format `beattime-checkpoint-v1`) =
+  `inputs.checkpoint.sha256` of segment i, its `n` = `inputs.checkpoint.n`; the entry's path from
+  `leaf_index` and `audit_path` leads to `root` of the file with `tree_size` of the file
+  (RFC 9162 §2.1.3.2).
+- Directory for `age`: next to `segments/`, the file `checkpoint.json` (the exact bytes of the
+  checkpoint file) and `entry.json` with the fields `digest`, `seq`, `utc`, `checkpoint` (number),
+  `leaf_index`, `audit_path` (list of hex hashes).
+- The bound of §10 from the entry to the root φ_j of segment j (for a B that contains φ_j, e.g. a
+  document with that root) is computed the same way, with j instead of the newest segment. The
+  Sigelith server gives it at `GET /api/hourglass/bounds`.
 
 ## 11. Test vectors (`vectors/vectors.json`)
 

@@ -3,6 +3,7 @@
 
     python -I -m unittest discover -s tests -v
 """
+import base64
 import copy
 import hashlib
 import importlib.util
@@ -470,6 +471,256 @@ class V1Tests(unittest.TestCase):
             code, out = self._cli('verify', tmp)
             self.assertEqual(code, 1, out)
             self.assertIn('proof.file', out)
+
+
+def _mth(leaves: list) -> bytes:
+    """RFC 9162 §2.1.1 MTH z definicji rekurencyjnej - niezaleznie od hg.inclusion_root."""
+    if len(leaves) == 1:
+        return leaves[0]
+    k = 1 << ((len(leaves) - 1).bit_length() - 1)
+    return hashlib.sha256(b'\x01' + _mth(leaves[:k]) + _mth(leaves[k:])).digest()
+
+
+def _audit_path(m: int, leaves: list) -> list:
+    """RFC 9162 §2.1.3.1 PATH(m, D[n])."""
+    if len(leaves) == 1:
+        return []
+    k = 1 << ((len(leaves) - 1).bit_length() - 1)
+    if m < k:
+        return _audit_path(m, leaves[:k]) + [_mth(leaves[k:])]
+    return _audit_path(m - k, leaves[k:]) + [_mth(leaves[:k])]
+
+
+class EntryAndFetchTests(unittest.TestCase):
+    """§10.1 i §10.3: maly dziennik (5 wpisow, checkpoint 26 jak plik z serwera), ciag v1 z tym
+    checkpointem w ziarnie kazdego odcinka (n = 4, t = 8, lambda = 4, k = 1, s_ref = 10: 2191 ms na
+    odcinek), fetch przez atrape serwera i age na pobranym katalogu."""
+
+    BASE = 'https://hourglass.example'
+    CP_N = 26
+
+    def setUp(self):
+        self.entries = [(seq, hashlib.sha256(f'document {seq}'.encode()).hexdigest(),
+                         f'2026-11-23T00:00:0{seq}.000000Z') for seq in range(1, 6)]
+        self.leaves = [hg.entry_leaf(*e) for e in self.entries]
+        self.checkpoint = hg.canonical_json({
+            'btc': {'height': 970000, 'hash': '11' * 32}, 'format': 'beattime-checkpoint-v1', 'key': 'test',
+            'kind': 'daily', 'last_chain_hash': '22' * 32, 'last_seq': 5, 'n': self.CP_N, 'prev': '33' * 32,
+            'root': _mth(self.leaves).hex(), 'sig': 'test', 'tree_size': 5, 'utc': '2026-11-23T00:00:10Z'})
+        self.records, self.proofs = self._chain(3)
+        self.key = base64.b64encode(hg.ed25519_public_key(gen_vectors.TEST_SECRET)).decode('ascii')
+
+    def _chain(self, count: int):
+        tag, n, t, lam = 'v1', 4, 8, 4
+        genesis = dict(gen_vectors.example_chain_v1()['genesis'])
+        phi, prev_utc = hg.genesis_root(tag, genesis), genesis['utc']
+        cp = {'n': self.CP_N, 'sha256': hashlib.sha256(self.checkpoint).hexdigest()}
+        records, proofs = [], []
+        for j in range(1, count + 1):
+            start, end = f'2026-11-23T00:0{j}:00.000000Z', f'2026-11-23T00:0{j}:30.000000Z'
+            inputs = {'btc': {'height': 970000 + j, 'hash': hashlib.sha256(f'block {j}'.encode()).hexdigest()},
+                      'checkpoint': cp, 'utc': start}
+            chi = hg.seed(tag, j, phi, inputs)
+            root, store = hg.compute(tag, n, chi, keep=True)
+            proof = hg.make_proof(n, store, hg.challenges(tag, n, chi, root, t))
+            rec = {'v': hg.FORMATS[tag]['segment'], 'j': j, 'n': n, 't': t, 'lambda': lam,
+                   'prev_root': phi.hex(), 'inputs': inputs, 'seed': chi.hex(), 'root': root.hex(),
+                   'proof': {'file': f'{j:06d}.proof', 'sha256': hashlib.sha256(proof).hexdigest()},
+                   'utc_end': end, 'gaps': [],
+                   'speed': {'nodes_per_s_min': 8, 'nodes_per_s_median': 8, 'nodes_per_s_max': 8},
+                   'ptb_offset_us': None, 'k_assumed': 1, 's_ref_nodes_per_s': 10,
+                   'claim_permille': hg.claim_permille(t, lam),
+                   'coverage_permille': hg.coverage_permille(n, 8, start, end)}
+            hg.check_segment(tag, rec, proof, phi, prev_utc, signed=False)
+            records.append(hg.sign_record_for_tests(rec, gen_vectors.TEST_SECRET))
+            proofs.append(proof)
+            phi, prev_utc = root, end
+        return records, proofs
+
+    def entry(self, index: int = 2) -> dict:
+        seq, digest, utc = self.entries[index]
+        return {'digest': digest, 'seq': seq, 'utc': utc, 'checkpoint': self.CP_N, 'leaf_index': index,
+                'audit_path': [h.hex() for h in _audit_path(index, self.leaves)]}
+
+    def server(self, index: int = 2, status: str = 'ok', proofs=None):
+        """Atrapa serwera Sigelith: url -> bajty (None = 404) i lista zapytan."""
+        e = self.entry(index)
+        clock = {'clock': 'test', 'operator': 'example.org', 'status': status}
+        if status == 'ok':
+            clock['absorbed'] = {'segment': 1, 'checkpoint': self.CP_N, 'path': {
+                'n': self.CP_N, 'file': f'/checkpoints/{self.CP_N:06d}.json', 'tree_size': 5,
+                'root': _mth(self.leaves).hex(), 'leaf_index': e['leaf_index'], 'audit_path': e['audit_path']}}
+        verify = {'found': True, 'digest': e['digest'], 'seq': e['seq'], 'utc': e['utc'],
+                  'hourglass': {'status': status, 'clock': 'test' if status == 'ok' else None, 'clocks': [clock]}}
+        files = {f'{self.BASE}/api/proof/verify?digest={e["digest"]}': json.dumps(verify).encode(),
+                 f'{self.BASE}/checkpoints/{self.CP_N:06d}.json': self.checkpoint}
+        for rec, proof in zip(self.records, proofs or self.proofs):
+            files[f'{self.BASE}/api/hourglass/test/segments/{rec["j"]}'] = hg.canonical_json(rec)
+            files[f'{self.BASE}/api/hourglass/test/segments/{rec["j"]}/proof'] = proof
+        asked = []
+
+        def get(url):
+            asked.append(url)
+            return files.get(url)
+        return get, asked
+
+    def _cli(self, *args):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = hg.main(['hourglass_ref.py', *args])
+        return code, out.getvalue()
+
+    def test_entry_leaf_and_inclusion_follow_rfc_9162(self):
+        seq, digest, utc = self.entries[0]
+        self.assertEqual(hg.entry_leaf(seq, digest, utc),
+                         hashlib.sha256(b'\x00' + f'beattime-entry-v1|{seq}|{digest}|{utc}'.encode()).digest())
+        for size in range(1, 18):
+            leaves = [hashlib.sha256(bytes([i])).digest() for i in range(size)]
+            root = _mth(leaves)
+            for m in range(size):
+                with self.subTest(size=size, m=m):
+                    path = _audit_path(m, leaves)
+                    self.assertEqual(hg.inclusion_root(leaves[m], m, size, path), root)
+                    if size > 1:
+                        self.assertNotEqual(hg.inclusion_root(leaves[m], (m + 1) % size, size, path), root)
+                    self.assertIsNone(hg.inclusion_root(leaves[m], m, size, path + [root]))
+            self.assertIsNone(hg.inclusion_root(leaves[0], size, size, []))
+
+    def test_check_entry_links_the_entry_to_the_seed(self):
+        cp = hg.check_entry(self.records[0], self.checkpoint, self.entry())
+        self.assertEqual((cp['n'], cp['tree_size']), (self.CP_N, 5))
+        bad = dict(self.entry(), digest='ab' * 32)
+        with self.assertRaisesRegex(hg.HourglassError, 'NIE jest w checkpoincie'):
+            hg.check_entry(self.records[0], self.checkpoint, bad)
+        with self.assertRaisesRegex(hg.HourglassError, 'NIE jest w checkpoincie'):
+            hg.check_entry(self.records[0], self.checkpoint, dict(self.entry(), leaf_index=3))
+        with self.assertRaisesRegex(hg.HourglassError, 'SHA-256 nie pasuje'):
+            hg.check_entry(self.records[0], self.checkpoint + b' ', self.entry())
+        with self.assertRaisesRegex(hg.HourglassError, 'innego checkpointu'):
+            hg.check_entry(self.records[0], self.checkpoint, dict(self.entry(), checkpoint=self.CP_N + 1))
+        with self.assertRaisesRegex(hg.HourglassError, 'zestaw pol'):
+            hg.check_entry(self.records[0], self.checkpoint, dict(self.entry(), extra=1))
+
+    def test_fetch_takes_the_shortest_run_for_an_age_and_age_checks_it(self):
+        import tempfile
+        get, asked = self.server()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = hg.fetch(os.path.join(tmp, 'proof'), self.entry()['digest'], age_s=4, server=self.BASE, get=get)
+            self.assertEqual((out['clock'], out['from'], out['to'], out['segments'], out['checkpoint'], out['seconds']),
+                             ('test', 1, 2, 2, self.CP_N, 4))
+            # 2191 ms na odcinek: dwa odcinki siegaja 4 s, trzeciego nie pobiera
+            self.assertNotIn(f'{self.BASE}/api/hourglass/test/segments/3', asked)
+            self.assertEqual(sorted(os.listdir(os.path.join(tmp, 'proof', 'segments'))),
+                             ['000001.json', '000001.proof', '000002.json', '000002.proof'])
+            code, text = self._cli('age', os.path.join(tmp, 'proof'), '--key', self.key)
+            self.assertEqual(code, 0, text)
+            self.assertIn('OK: segments 1..2 verified (v1): 2 with the full proof', text)
+            self.assertIn(f'is in checkpoint {self.CP_N}', text)
+            self.assertIn('At least 4 s', text)
+            self.assertIn('so this entry is at least that old now', text)
+            # podmieniony wpis: age odrzuca
+            entry_path = os.path.join(tmp, 'proof', 'entry.json')
+            with open(entry_path, 'rb') as fh:
+                good = fh.read()
+            with open(entry_path, 'wb') as fh:
+                fh.write(hg.canonical_json(dict(self.entry(), digest='cd' * 32)))
+            code, text = self._cli('age', os.path.join(tmp, 'proof'))
+            self.assertEqual(code, 1, text)
+            self.assertIn('REJECTED: wpis NIE jest w checkpoincie', text)
+            with open(entry_path, 'wb') as fh:
+                fh.write(good)
+            os.remove(os.path.join(tmp, 'proof', 'checkpoint.json'))
+            code, text = self._cli('age', os.path.join(tmp, 'proof'))
+            self.assertEqual(code, 1, text)
+
+    def test_fetch_to_a_segment_and_its_refusals(self):
+        import tempfile
+        digest = self.entry()['digest']
+        with tempfile.TemporaryDirectory() as tmp:
+            get, _ = self.server()
+            out = hg.fetch(os.path.join(tmp, 'a'), digest, to=3, server=self.BASE, get=get)
+            self.assertEqual((out['from'], out['to'], out['seconds']), (1, 3, 6))
+            code, text = self._cli('age', os.path.join(tmp, 'a'))
+            self.assertIn('At least 6 s', text)
+            self.assertIn('signatures NOT checked', text)
+            cases = [
+                ({'age_s': 7}, self.server()[0], 'jeszcze tego nie siega: odcinki 1..3 daja co najmniej 6 s'),
+                ({'to': 4}, self.server()[0], 'odcinek 4 zegara test nie jest opublikowany'),
+                ({'age_s': 4}, self.server(status='pending')[0], 'nie wchlonal jeszcze tego wpisu'),
+                ({'age_s': 4}, self.server(proofs=[self.proofs[1], self.proofs[1], self.proofs[2]])[0],
+                 'odcinek 1: to nie dowod z rekordu'),
+                ({'age_s': 4, 'to': 2}, self.server()[0], 'podaj --age albo --to'),
+            ]
+            for k, (kwargs, get, message) in enumerate(cases):
+                with self.subTest(message=message), self.assertRaisesRegex(hg.HourglassError, message):
+                    hg.fetch(os.path.join(tmp, f'case{k}'), digest, server=self.BASE, get=get, **kwargs)
+            with self.assertRaisesRegex(hg.HourglassError, 'katalog musi byc pusty'):
+                hg.fetch(os.path.join(tmp, 'a'), digest, age_s=1, server=self.BASE, get=self.server()[0])
+            with self.assertRaisesRegex(hg.HourglassError, 'nie ma w dzienniku'):
+                hg.fetch(os.path.join(tmp, 'b'), digest, age_s=1, server=self.BASE,
+                         get=lambda url: b'{"found": false}')
+
+    def test_cli_fetch_and_usage(self):
+        import tempfile
+        get, _ = self.server()
+        saved = hg._http_get
+        hg._http_get = get
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                code, text = self._cli('fetch', os.path.join(tmp, 'p'), '--digest', self.entry()['digest'],
+                                       '--age', '4s', '--server', self.BASE)
+                self.assertEqual(code, 0, text)
+                self.assertIn('clock test, segments 1..2 (2 record(s) with full proofs', text)
+                self.assertIn('Nothing is trusted yet', text)
+                code, text = self._cli('fetch', os.path.join(tmp, 'q'), '--digest', self.entry()['digest'],
+                                       '--age', '1d', '--server', self.BASE)
+                self.assertEqual(code, 1, text)
+                self.assertIn('FAILED:', text)
+                for args in (('--age', '4'), ('--digest', 'ab' * 32), ('--digest', 'ab' * 32, '--age', '1', '--to', '2'),
+                             ('--digest', 'ab' * 32, '--age')):
+                    with self.subTest(args=args):
+                        self.assertEqual(self._cli('fetch', os.path.join(tmp, 'r'), *args)[0], 2)
+        finally:
+            hg._http_get = saved
+        self.assertEqual([hg.parse_age(x) for x in ('90', '90s', '15m', '24h', '1d')], [90, 90, 900, 86400, 86400])
+        for bad in ('', '0', '1w', '-1', '1.5h', 'd'):
+            with self.subTest(age=bad), self.assertRaises(hg.HourglassError):
+                hg.parse_age(bad)
+
+    def test_http_get_against_a_local_server(self):
+        import http.server
+        import threading
+        state = {'busy': 0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == '/busy' and state['busy'] == 0:
+                    state['busy'] += 1
+                    self.send_response(429)
+                    self.send_header('Retry-After', '0')
+                    self.end_headers()
+                    return
+                body = {'/ok': b'abc', '/busy': b'later'}.get(self.path)
+                self.send_response(200 if body is not None else 404)
+                self.end_headers()
+                self.wfile.write(body or b'')
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f'http://127.0.0.1:{server.server_address[1]}'
+            self.assertEqual(hg._http_get(base + '/ok'), b'abc')
+            self.assertIsNone(hg._http_get(base + '/missing'))
+            self.assertEqual(hg._http_get(base + '/busy'), b'later')
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 class VectorFileTests(unittest.TestCase):

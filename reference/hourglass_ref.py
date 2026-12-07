@@ -13,12 +13,18 @@ Uzycie z wiersza polecen:
 
     python -I hourglass_ref.py verify <katalog> [--key <base64>]...
     python -I hourglass_ref.py age <katalog> [--key <base64>]...
+    python -I hourglass_ref.py fetch <pusty katalog> --digest <sha256> (--age <T> | --to <j>)
+                                     [--clock <nazwa>] [--server <url>]
 
 verify: <katalog> zawiera genesis.json oraz segments/<j>.json i segments/<j>.proof - caly
 ciag od genesis. age: <katalog> zawiera segments/ z odcinkami i ... j bez genesis (dowod wieku
-wpisu wchlonietego w odcinek i); dowody moga byc przedrostkami (SPEC.md §10.1).
+wpisu wchlonietego w odcinek i); dowody moga byc przedrostkami (SPEC.md §10.1); z entry.json
+i checkpoint.json age sprawdza tez, ze wpis jest w checkpoincie z ziarna odcinka i (§10.3).
 --key: klucz publiczny operatora z jego historii kluczy (v1, SPEC.md §8); bez --key podpisy
 nie sa sprawdzane - dolne ograniczenie czasu od nich nie zalezy.
+fetch: jedyne polecenie z siecia - pobiera z serwera Sigelith najkrotszy ciag odcinkow od tego,
+ktory wchlonal wpis, dla zadanego wieku T (np. 1d) albo do odcinka j, z pelnymi dowodami, do tego
+checkpoint i sciezke wpisu; niczego nie sprawdza - to robi potem age.
 """
 import base64
 import datetime
@@ -720,6 +726,204 @@ def absorbing_segment_from(records: list, checkpoint_n: int) -> int:
     return 0
 
 
+# §10.3 Wpis dziennika Sigelith w checkpoincie z ziarna odcinka i - lancuch samych skrotow.
+
+ENTRY_V1 = 'beattime-entry-v1'
+CHECKPOINT_V1 = 'beattime-checkpoint-v1'
+ENTRY_KEYS = frozenset({'digest', 'seq', 'utc', 'checkpoint', 'leaf_index', 'audit_path'})
+
+
+def entry_leaf(seq: int, digest: str, utc: str) -> bytes:
+    """Lisc drzewa dziennika Sigelith (RFC 9162): SHA-256(0x00 || ASCII("beattime-entry-v1|seq|digest|utc")),
+    seq dziesietnie, digest - 64 znaki hex, utc z mikrosekundami."""
+    _check_int(seq, 'entry.seq', 1)
+    _check_hex64(digest, 'entry.digest')
+    _check_utc(utc, 'entry.utc')
+    return _sha256(b'\x00' + f'{ENTRY_V1}|{seq}|{digest}|{utc}'.encode('ascii'))
+
+
+def inclusion_root(leaf: bytes, index: int, size: int, path: list):
+    """RFC 9162 §2.1.3.2: korzen drzewa o `size` lisciach wyliczony z liscia nr `index` i jego
+    sciezki - albo None, gdy sciezka nie pasuje do pozycji i rozmiaru drzewa."""
+    if not 0 <= index < size:
+        return None
+    fn, sn, r = index, size - 1, leaf
+    for p in path:
+        if sn == 0:
+            return None
+        if fn & 1 or fn == sn:
+            r = _sha256(b'\x01' + p + r)
+            if not fn & 1:
+                while fn and not fn & 1:
+                    fn >>= 1
+                    sn >>= 1
+        else:
+            r = _sha256(b'\x01' + r + p)
+        fn >>= 1
+        sn >>= 1
+    return r if sn == 0 else None
+
+
+def check_entry(rec: dict, checkpoint_bytes: bytes, entry: dict) -> dict:
+    """§10.3: wpis jest w checkpoincie z wejsc odcinka `rec` (i). SHA-256 pliku checkpointu = skrot
+    z ziarna, ten sam numer, sciezka wpisu prowadzi do korzenia drzewa z pliku. Same skroty - podpisy
+    dziennika nie sa do tego potrzebne. Zwraca checkpoint (slownik)."""
+    cp_in = rec['inputs']['checkpoint']
+    _require(isinstance(checkpoint_bytes, bytes) and hashlib.sha256(checkpoint_bytes).hexdigest() == cp_in['sha256'],
+             f"checkpoint.json to nie checkpoint z ziarna odcinka {rec['j']} (SHA-256 nie pasuje)")
+    cp = json.loads(checkpoint_bytes.decode('utf-8'))
+    _require(isinstance(cp, dict) and cp.get('format') == CHECKPOINT_V1, f'checkpoint: format musi byc {CHECKPOINT_V1}')
+    _require(cp.get('n') == cp_in['n'], 'checkpoint: inny numer niz w ziarnie')
+    _check_int(cp.get('tree_size'), 'checkpoint.tree_size', 1)
+    _check_hex64(cp.get('root'), 'checkpoint.root')
+    leaf = _check_entry_fields(entry)
+    _require(entry['checkpoint'] == cp_in['n'], 'entry: sciezka do innego checkpointu niz ten z ziarna')
+    root = inclusion_root(leaf, entry['leaf_index'], cp['tree_size'], [bytes.fromhex(h) for h in entry['audit_path']])
+    _require(root == bytes.fromhex(cp['root']), 'wpis NIE jest w checkpoincie (sciezka nie prowadzi do jego korzenia)')
+    return cp
+
+
+def _check_entry_fields(entry) -> bytes:
+    """Pola entry.json (§10.3); zwraca lisc wpisu."""
+    _require(isinstance(entry, dict) and set(entry) == ENTRY_KEYS, 'entry: zly zestaw pol')
+    _check_int(entry['checkpoint'], 'entry.checkpoint', 1)
+    _check_int(entry['leaf_index'], 'entry.leaf_index')
+    path = entry['audit_path']
+    _require(isinstance(path, list) and len(path) <= 64, 'entry.audit_path: lista skrotow')
+    for h in path:
+        _check_hex64(h, 'entry.audit_path')
+    return entry_leaf(entry['seq'], entry['digest'], entry['utc'])
+
+
+# §10.1 Dowod zadanego wieku z serwera Sigelith: polecenie fetch. Jedyna czesc tego pliku, ktora
+# uzywa sieci; verify i age dzialaja bez niej i niczego z serwera nie przyjmuja na slowo.
+
+DEFAULT_SERVER = 'https://sigelith.org'
+MAX_FETCH_SEGMENTS = 1_000_000          # bezpiecznik na serwer, ktory podaje rekordy bez konca
+_CLOCK = re.compile(r'^[a-z0-9][a-z0-9-]{0,31}$')
+_AGE = re.compile(r'^([0-9]{1,9})([smhd]?)$')
+_AGE_UNITS = {'': 1, 's': 1, 'm': 60, 'h': 3600, 'd': 86400}
+
+
+def parse_age(text: str) -> int:
+    """Wiek z wiersza polecen: '86400', '1440m', '24h', '1d' -> sekundy."""
+    m = _AGE.match(text or '')
+    _require(m is not None and int(m.group(1)) > 0, 'age: liczba sekund albo z jednostka s, m, h, d (np. 1d)')
+    return int(m.group(1)) * _AGE_UNITS[m.group(2)]
+
+
+def _http_get(url: str, tries: int = 6):
+    """GET: bajty odpowiedzi albo None przy 404. Przy 429 i 503 czeka (Retry-After) i ponawia."""
+    import time
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, headers={'User-Agent': 'sigelith-hourglass-reference'})
+    for attempt in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            if exc.code not in (429, 503) or attempt + 1 == tries:
+                raise HourglassError(f'{url}: HTTP {exc.code}') from None
+            retry = (exc.headers.get('Retry-After') or '') if exc.headers else ''
+            time.sleep(min(int(retry), 300) if retry.isdigit() else 2 ** attempt)
+        except (urllib.error.URLError, OSError) as exc:
+            if attempt + 1 == tries:
+                raise HourglassError(f'{url}: {getattr(exc, "reason", exc)}') from None
+            time.sleep(2 ** attempt)
+    raise HourglassError(f'{url}: brak odpowiedzi')
+
+
+def _get_json(get, url: str, what: str):
+    raw = get(url)
+    _require(raw is not None, f'{what}: nie ma ({url})')
+    try:
+        return raw, json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise HourglassError(f'{what}: to nie JSON ({url})') from None
+
+
+def fetch(directory: str, digest: str, age_s: int = None, to: int = None, clock: str = None,
+          server: str = DEFAULT_SERVER, get=None) -> dict:
+    """§10.1: najkrotszy ciag odcinkow od tego, ktory wchlonal wpis - rekordy i PELNE dowody odcinkow
+    i..j (j: pierwszy, przy ktorym ograniczenie siega `age_s`, albo `to`), plik checkpointu z ziarna
+    odcinka i (checkpoint.json) i sciezka wpisu do niego (entry.json), w ukladzie czytanym przez `age`.
+    Serwer tylko wskazuje, co pobrac; sprawdza to dopiero `age` (§10.1, §10.3). `get`: funkcja
+    url -> bajty albo None (404); domyslnie HTTP. Zwraca podsumowanie (liczby jeszcze niesprawdzone)."""
+    get = get or _http_get
+    _check_hex64(digest, 'digest')
+    _require((age_s is None) != (to is None), 'podaj --age albo --to')
+    _check_int(age_s if to is None else to, 'age' if to is None else 'to', 1)
+    _require(not os.path.exists(directory) or (os.path.isdir(directory) and not os.listdir(directory)),
+             f'{directory}: katalog musi byc pusty albo nie istniec')
+    base = server.rstrip('/')
+    _, d = _get_json(get, f'{base}/api/proof/verify?digest={digest}', 'wpis')
+    _require(isinstance(d, dict) and d.get('found') is not False, 'tego skrotu nie ma w dzienniku')
+    h = d.get('hourglass') if isinstance(d.get('hourglass'), dict) else {}
+    name = clock or h.get('clock')
+    _require(name is not None, 'zaden zegar Klepsydry nie wchlonal jeszcze tego wpisu')
+    _require(isinstance(name, str) and bool(_CLOCK.match(name)), 'zegar: nazwa z a-z, 0-9 i -')
+    item = next((c for c in h.get('clocks') or [] if isinstance(c, dict) and c.get('clock') == name), None)
+    _require(item is not None and item.get('status') == 'ok', f'zegar {name} nie wchlonal jeszcze tego wpisu')
+    absorbed = item.get('absorbed') if isinstance(item.get('absorbed'), dict) else {}
+    i, cp_n, path = absorbed.get('segment'), absorbed.get('checkpoint'), absorbed.get('path')
+    _check_int(i, 'absorbed.segment', 1)
+    _check_int(cp_n, 'absorbed.checkpoint', 1)
+    _require(isinstance(path, dict) and path.get('n') == cp_n, 'brak sciezki wpisu do checkpointu')
+    _require(to is None or to >= i, f'odcinek {to} jest wczesniejszy niz odcinek {i}, ktory wchlonal wpis')
+    entry = {'digest': digest, 'seq': d.get('seq'), 'utc': d.get('utc'), 'checkpoint': cp_n,
+             'leaf_index': path.get('leaf_index'), 'audit_path': path.get('audit_path')}
+    _check_entry_fields(entry)
+    entry_bytes = canonical_json(entry)
+    cp_raw = get(f'{base}/checkpoints/{cp_n:06d}.json')
+    _require(cp_raw is not None, f'brak pliku checkpointu {cp_n}')
+
+    records, total_ms, j = [], 0, i
+    while True:
+        _require(len(records) < MAX_FETCH_SEGMENTS, f'wiecej niz {MAX_FETCH_SEGMENTS} odcinkow')
+        raw = get(f'{base}/api/hourglass/{name}/segments/{j}')
+        if raw is None:
+            break
+        try:
+            rec = json.loads(raw.decode('utf-8'))
+            ok = isinstance(rec, dict) and rec.get('j') == j and rec['proof']['file'] == f'{j:06d}.proof'
+            work = segment_work_ms(rec) if ok else 0
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            ok = False
+        _require(ok, f'odcinek {j}: zly rekord')
+        records.append((j, raw, rec))
+        total_ms += work
+        if (age_s is not None and total_ms // 1000 >= age_s) or j == to:
+            break
+        j += 1
+    if to is not None:
+        _require(bool(records) and records[-1][0] == to, f'odcinek {to} zegara {name} nie jest opublikowany')
+    else:
+        _require(total_ms // 1000 >= age_s, f'zegar {name} jeszcze tego nie siega: odcinki {i}..{j - 1} daja '
+                                            f'co najmniej {total_ms // 1000} s')
+
+    seg_dir = os.path.join(directory, 'segments')
+    os.makedirs(seg_dir, exist_ok=True)
+    size = 0
+    for j, raw, rec in records:
+        proof = get(f'{base}/api/hourglass/{name}/segments/{j}/proof')
+        _require(proof is not None, f'odcinek {j}: brak dowodu')
+        _require(hashlib.sha256(proof).hexdigest() == rec['proof']['sha256'], f'odcinek {j}: to nie dowod z rekordu')
+        with open(os.path.join(seg_dir, f'{j:06d}.json'), 'wb') as fh:
+            fh.write(raw)
+        with open(os.path.join(seg_dir, f'{j:06d}.proof'), 'wb') as fh:
+            fh.write(proof)
+        size += len(raw) + len(proof)
+    with open(os.path.join(directory, 'checkpoint.json'), 'wb') as fh:
+        fh.write(cp_raw)
+    with open(os.path.join(directory, 'entry.json'), 'wb') as fh:
+        fh.write(entry_bytes)
+    return {'clock': name, 'from': i, 'to': records[-1][0], 'segments': len(records), 'bytes': size,
+            'checkpoint': cp_n, 'seconds': total_ms // 1000}
+
+
 # Wiersz polecen.
 
 def _load_segments(seg_dir: str):
@@ -754,11 +958,48 @@ def _print_v1_bound(records: list, seconds: int, what: str) -> None:
           f'speed), counting only the share of work the checks guarantee (claim_permille per segment).')
 
 
-def main(argv: list) -> int:
-    usage = 'usage: python -I hourglass_ref.py verify|age <directory> [--key <base64>]...'
-    if len(argv) < 3 or argv[1] not in ('verify', 'age'):
+_FETCH_OPTIONS = ('--digest', '--age', '--to', '--clock', '--server')
+
+
+def _main_fetch(directory: str, rest: list, usage: str) -> int:
+    opts = {}
+    while rest:
+        if len(rest) < 2 or rest[0] not in _FETCH_OPTIONS or rest[0] in opts:
+            print(usage, file=sys.stderr)
+            return 2
+        opts[rest[0]] = rest[1]
+        rest = rest[2:]
+    if '--digest' not in opts or ('--age' in opts) == ('--to' in opts):
         print(usage, file=sys.stderr)
         return 2
+    server = opts.get('--server', DEFAULT_SERVER)
+    try:
+        age_s = parse_age(opts['--age']) if '--age' in opts else None
+        _require('--to' not in opts or opts['--to'].isdigit(), 'to: numer odcinka')
+        to = int(opts['--to']) if '--to' in opts else None
+        out = fetch(directory, opts['--digest'].lower(), age_s=age_s, to=to, clock=opts.get('--clock'),
+                    server=server)
+    except (HourglassError, OSError, ValueError) as exc:
+        print(f'FAILED: {exc}')
+        return 1
+    print(f"Fetched from {server}: clock {out['clock']}, segments {out['from']}..{out['to']} "
+          f"({out['segments']} record(s) with full proofs, {out['bytes'] / 2 ** 20:.1f} MiB), checkpoint "
+          f"{out['checkpoint']} from the seed of segment {out['from']} and the entry's inclusion path to it.")
+    print(f'Nothing is trusted yet. Check: python -I hourglass_ref.py age {directory} --key <a key from the '
+          f"operator's key history>")
+    return 0
+
+
+def main(argv: list) -> int:
+    usage = ('usage: python -I hourglass_ref.py verify|age <directory> [--key <base64>]...\n'
+             '       python -I hourglass_ref.py fetch <empty directory> --digest <sha256> (--age <T> | --to <j>) '
+             '[--clock <name>] [--server <url>]\n'
+             '       T: seconds, or with a unit s, m, h, d (e.g. 1d)')
+    if len(argv) < 3 or argv[1] not in ('verify', 'age', 'fetch'):
+        print(usage, file=sys.stderr)
+        return 2
+    if argv[1] == 'fetch':
+        return _main_fetch(argv[2], argv[3:], usage)
     keys, rest = [], argv[3:]
     while rest:
         if rest[0] != '--key' or len(rest) < 2:
@@ -780,6 +1021,13 @@ def main(argv: list) -> int:
             tag = next((t for t, f in FORMATS.items() if f['segment'] == records[0].get('v')), None)
             _require(tag is not None, 'unknown segment format')
             checked = verify_range(tag, records, proofs, keys=(keys or None) if tag == 'v1' else None)
+            entry = None
+            if os.path.exists(os.path.join(path, 'entry.json')):
+                # §10.3: wpis w checkpoincie z ziarna odcinka i (fetch zapisuje oba pliki)
+                with open(os.path.join(path, 'entry.json'), encoding='utf-8') as fh:
+                    entry = json.load(fh)
+                with open(os.path.join(path, 'checkpoint.json'), 'rb') as fh:
+                    check_entry(records[0], fh.read(), entry)
     except (HourglassError, OSError, ValueError) as exc:
         print(f'REJECTED: {exc}')
         return 1
@@ -810,13 +1058,17 @@ def main(argv: list) -> int:
     cp, btc = records[0]['inputs']['checkpoint'], records[0]['inputs']['btc']
     print(f'The inputs of segment {i} existed before it started: Sigelith checkpoint {cp["n"]} '
           f'(sha256 {cp["sha256"]}) and Bitcoin block {btc["height"]} ({btc["hash"]}).')
+    if entry is not None:
+        print(f'The entry {entry["digest"]} (#{entry["seq"]} of the Sigelith log) is in checkpoint {cp["n"]}: '
+              f'its inclusion path leads to the root of checkpoint.json, whose SHA-256 is in the seed of '
+              f'segment {i}.')
     if tag == 'p0':
         print('Phase 0 records: use verify with the whole chain for the phase 0 bound.')
         return 0
     print(f'Signatures: {signatures}.')
+    covered = 'this entry is' if entry is not None else 'everything that checkpoint covers is'
     _print_v1_bound(records, min_elapsed_seconds_v1(records, checked),
-                    f'from the start of segment {i} to the end of segment {j}, so everything that checkpoint '
-                    f'covers is at least that old now')
+                    f'from the start of segment {i} to the end of segment {j}, so {covered} at least that old now')
     return 0
 
 
